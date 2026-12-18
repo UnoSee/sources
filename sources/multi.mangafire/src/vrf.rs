@@ -1,63 +1,106 @@
-// reference: https://github.com/disk-iq8/extensions-source/blob/4125cade05e57307d6c97d1cbdfdd9bf2bb443a1/src/all/mangafire/src/eu/kanade/tachiyomi/extension/all/mangafire/VrfSigner.kt
-use aidoku::alloc::{string::String, vec::Vec};
+// Request signing and response decryption used by the mangafire.to v2 api.
+//
+// Requests carry `vrf=utl.<window>.<mac>`, where `window` is the current unix time divided
+// into 10 minute buckets (base36) and `mac` is the first 12 bytes of
+// HMAC-SHA256(window + "\n" + path_and_query), base64url encoded.
+//
+// Responses with the `x-enc: 1` header are a 12 byte nonce followed by AES-256-GCM
+// ciphertext; the plaintext is raw-deflate compressed JSON.
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
+use aidoku::{
+	Result,
+	alloc::{String, Vec},
+	imports::std::current_date,
+	prelude::*,
+};
 use base64::{
 	Engine as _,
 	engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
-const TABLE_1: &str = "yINlmUNho8VYJT+ibTIP+9ESiULpVEtMOoD6U6lRE0R/xwXo/Xp9NrUgC4cw/Lmo33vUyjUE40kUoEWIr/fxfNNcq2s79ShQ5NhNrFnJ4hXPwOu/SuXzIbuTQKGFvfm08E9jvCfqAtoDqvQq3dVWPQFmJjgvkISBeXY3BgANR+yVnjGbcxZ47d6kLNfZPIayTq3/YGySb1KuVZodWp/WGNAO5pfMcpaK53Hhs0allBszaMaxuouOwdxbwgxIw6YunSsXjI05Yi0j9j4eHKfSXR8Ifo/Od+8iamRfCXTyvm7NGRGYdcQ0ywcK/u6RXhrbcCm4t2eCtrDgQVecJGkQ+A==";
-const KEY_1: &str = "0Ec58JOY3uBzJK9m3zqIOpdlF7UFiax9DmA=";
-const TABLE_2: &str = "IUFltCxD3Oc2cwCgkJffthaOg9cgPUb0LgW6H/VtfcF0kc5F25t+aWj6JH9VOhOaY0rAFdUxlDnl5BLNvwEJvQtP5qcw7vdb/K+chnbwnspSHT8mz5lqwz41TezG0hkO06FTjJZhsyNuFLDpD2ZZxQj/QIRcF90zpmQ7Byu483WsQqUE0C342HL+JXngRB6fRzxRyVTaKu83h7UYTJ0QMt6ixFh6S3F8gqkKwrGTL3jHNBsD45UnifK8+RGtishQV2K3rujLKEkiZxpr2dYcudFW4oFsDKhad3CLBvuyTqsCo4B7mL5IKQ1vXo/MOOvq1I1d8ar9X6Ttu5KF4fZgiA==";
-const KEY_2: &str = "AAdjb1iPY8CiDmq9H34tKTBF8a3oDQ==";
-const TABLE_3: &str = "NQHlu1/wVO5EmkwQymF810qqY2xG1k2obcas4Z9mCsPEIFl9pRIjFxbJ7ybMHbBckT5Ton85E0FOeHezbh/mjlEYpmpnlXOS8dgrqeq2KfxImTh1YK9y0PeMNhzA1OQzSY9brYOJq/l2QnE/hwOeZIhPixVSKIUlDb5vLcH6RWKxkIEMuP0bDwIqQ71AJJaEaMJL7A6YtyIwoRT+L5v4aZzodN/0+3nOGsfblFjgxSfPzVDjNFeNl5P26+kEC/8AHgdrpAbt3hHz3HrRN1Y6e+JHgF7ncFWnoF0y3THL1S71WgWGCa6KtSzTCCG58n68nTyj2T3Sshk7utqCtMi/ZQ==";
-const KEY_3: &str = "DELOJgPsVaCcblDtTGMdHzM=";
+const HMAC_KEY: &str = "CUoPicmCTcHDmGfeWtN2wBc/T0hVTTvtgIcy3nATLpY=";
+const AES_KEY: &str = "tgzq6LAD+dLkTijNlryQsEHGdbBaIGK7rUYDLuJ4Psc=";
+const WINDOW_SECONDS: i64 = 600;
+const MAC_LEN: usize = 12;
+const NONCE_LEN: usize = 12;
 
-fn encrypt_stage(data: &[u8], table: &[u8], key: &[u8], iv: u8) -> Vec<u8> {
-	let mut output = Vec::with_capacity(data.len());
-	let mut previous = iv;
-	for (index, byte) in data.iter().enumerate() {
-		previous = table[(byte ^ key[index % key.len()] ^ previous) as usize];
-		output.push(previous);
+fn to_base36(mut value: u64) -> String {
+	const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+	if value == 0 {
+		return "0".into();
 	}
-	output
+	let mut out = Vec::new();
+	while value > 0 {
+		out.push(DIGITS[(value % 36) as usize]);
+		value /= 36;
+	}
+	out.reverse();
+	String::from_utf8(out).unwrap_or_default()
 }
 
+/// Signs a request path (including `/api/v2` and the query string) for the given unix time.
+pub fn sign_at(path: &str, timestamp: i64) -> String {
+	let window = to_base36((timestamp.max(0) / WINDOW_SECONDS) as u64);
+	let key = STANDARD.decode(HMAC_KEY).expect("valid hmac key");
+	let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("hmac accepts any key length");
+	mac.update(window.as_bytes());
+	mac.update(b"\n");
+	mac.update(path.as_bytes());
+	let digest = mac.finalize().into_bytes();
+	format!(
+		"utl.{window}.{}",
+		URL_SAFE_NO_PAD.encode(&digest[..MAC_LEN])
+	)
+}
+
+/// Signs a request path for the current time.
 pub fn sign(path: &str) -> String {
-	let stages = [
-		(
-			STANDARD.decode(TABLE_1).expect("valid VRF table"),
-			STANDARD.decode(KEY_1).expect("valid VRF key"),
-			0x5A,
-		),
-		(
-			STANDARD.decode(TABLE_2).expect("valid VRF table"),
-			STANDARD.decode(KEY_2).expect("valid VRF key"),
-			0x35,
-		),
-		(
-			STANDARD.decode(TABLE_3).expect("valid VRF table"),
-			STANDARD.decode(KEY_3).expect("valid VRF key"),
-			0xBA,
-		),
-	];
-	let mut data = path.as_bytes().to_vec();
-	for (table, key, iv) in stages {
-		data = encrypt_stage(&data, &table, &key, iv);
+	sign_at(path, current_date())
+}
+
+/// Decrypts and inflates an encrypted api response body.
+pub fn decrypt(data: &[u8]) -> Result<Vec<u8>> {
+	if data.len() <= NONCE_LEN {
+		bail!("Encrypted response is too short");
 	}
-	URL_SAFE_NO_PAD.encode(data)
+	let key = STANDARD.decode(AES_KEY).expect("valid aes key");
+	let cipher = Aes256Gcm::new_from_slice(&key).expect("aes key is 32 bytes");
+	let (nonce, ciphertext) = data.split_at(NONCE_LEN);
+	let compressed = cipher
+		.decrypt(Nonce::from_slice(nonce), ciphertext)
+		.map_err(|_| error!("Failed to decrypt response"))?;
+	miniz_oxide::inflate::decompress_to_vec(&compressed)
+		.map_err(|_| error!("Failed to decompress response"))
 }
 
 #[cfg(test)]
 mod tests {
-	use super::sign;
+	use super::*;
+	use aidoku_test::aidoku_test;
 
-	#[test]
+	#[aidoku_test]
+	fn base36() {
+		assert_eq!(to_base36(0), "0");
+		assert_eq!(to_base36(2995888), "1s7n4");
+	}
+
+	#[aidoku_test]
 	fn signs_titles_query() {
+		// value produced by the website for the same path and time window
 		assert_eq!(
-			sign(
-				"/titles?content_rating[0]=safe&content_rating[1]=suggestive&limit=30&order[chapter_updated_at]=desc&page=1"
-			),
-			"8sK3xtqdFZdOu6WNqS1bZ0shnUDqyRXMnh4NlZ7aYCPUhmAbm1C1qPzeL_OIIf0obIggCZIHJHIF_VdaYGWoz1D2WyKu2XhBqaoQcC-UzOL9vlMOE6MXU01kzYuIPwgPSvk_Z55Rw17nfA"
+			sign_at("/api/v2/titles?page=5&limit=30&sort=hot", 1797532869),
+			"utl.1s7n4.Mb-a2v0OWo30Zcht"
 		);
+	}
+
+	#[aidoku_test]
+	fn decrypts_response() {
+		// encrypted body of an unauthenticated `/api/v2/me` response
+		let body = STANDARD
+			.decode("gt/teoqAid2fiutL/ey3f1XRaIo/yvLBhDRYcwtNakmJgu1I9ri6nnKCrw==")
+			.unwrap();
+		assert_eq!(decrypt(&body).unwrap(), b"{\"data\":null}");
 	}
 }

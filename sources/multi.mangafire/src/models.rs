@@ -7,30 +7,27 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct ApiResponse<T> {
-	pub items: Vec<T>,
+	pub data: Vec<T>,
 	pub meta: Option<ApiMeta>,
 }
 
 #[derive(Deserialize)]
 pub struct ApiMeta {
-	#[serde(rename = "hasNext")]
-	pub has_next: bool,
+	pub has_more: bool,
 }
 
 #[derive(Deserialize)]
 pub struct ApiManga {
-	pub hid: String,
-	pub slug: Option<String>,
+	pub id: String,
 	pub title: String,
 	pub poster: Option<ApiPoster>,
-	#[serde(rename = "latestChapter")]
 	pub latest_chapter: Option<f32>,
 }
 
 impl From<ApiManga> for Manga {
 	fn from(value: ApiManga) -> Self {
 		Manga {
-			key: value.hid,
+			key: value.id,
 			title: value.title,
 			cover: value
 				.poster
@@ -54,14 +51,11 @@ pub struct ApiDetailsResponse {
 
 #[derive(Deserialize)]
 pub struct ApiMangaDetails {
-	// pub hid: String,
-	// pub slug: Option<String>,
 	pub title: String,
 	#[serde(rename = "type")]
 	pub manga_type: Option<String>,
 	pub status: Option<String>,
 	pub poster: Option<ApiPoster>,
-	#[serde(rename = "synopsisHtml")]
 	pub synopsis_html: Option<String>,
 	pub authors: Option<Vec<ApiEntity>>,
 	pub artists: Option<Vec<ApiEntity>>,
@@ -71,32 +65,33 @@ pub struct ApiMangaDetails {
 
 #[derive(Deserialize)]
 pub struct ApiEntity {
-	pub title: String,
+	pub name: String,
 }
 
 #[derive(Deserialize)]
 pub struct ApiChapter {
-	pub id: i32,
+	pub id: String,
 	pub number: f32,
+	pub volume: Option<f32>,
 	pub name: Option<String>,
 	pub r#type: Option<String>,
-	#[serde(rename = "createdAt")]
 	pub created_at: Option<i64>,
 }
 
 impl ApiChapter {
 	pub fn into_chapter(self, manga_key: &str, lang: &str) -> Chapter {
 		Chapter {
-			key: self.id.to_string(),
+			url: Some(format!("{BASE_URL}/title/{manga_key}/chapter/{}", self.id)),
+			key: self.id,
 			title: self.name.filter(|name| !name.is_empty()),
 			chapter_number: Some(self.number),
+			volume_number: self.volume,
 			date_uploaded: self.created_at,
 			scanlators: if self.r#type.as_deref() == Some("official") {
 				Some(vec!["Official".into()])
 			} else {
 				None
 			},
-			url: Some(format!("{BASE_URL}/title/{manga_key}/chapter/{}", self.id)),
 			language: Some(lang.to_string()),
 			..Default::default()
 		}
@@ -110,7 +105,12 @@ pub struct ApiPagesResponse {
 
 #[derive(Deserialize)]
 pub struct ApiChapterPages {
-	pub pages: Vec<ApiPage>,
+	pub pages: ApiPageList,
+}
+
+#[derive(Deserialize)]
+pub struct ApiPageList {
+	pub items: Vec<ApiPage>,
 }
 
 #[derive(Deserialize)]
